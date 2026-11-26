@@ -170,8 +170,52 @@ def nova_rodada(pedidos: list[dict]) -> list[dict]:
              else p["situacao"]} for p in pedidos]
 
 
+def _bloco_para_anexo(bloco: dict) -> dict | None:
+    """Um arquivo dentro da mensagem (botão de anexo do LangGraph Studio ou formato padrão do LangChain) no formato
+    do campo `anexo` do /chat: nome, tipo e conteúdo em base64."""
+    if bloco.get("type") == "file" and isinstance(bloco.get("file"), dict):   # {"file": {"file_data", "filename"}}
+        url, nome = bloco["file"].get("file_data", ""), bloco["file"].get("filename")
+    elif bloco.get("type") == "image_url":                                    # {"image_url": {"url": "data:..."}}
+        url, nome = (bloco.get("image_url") or {}).get("url", ""), None
+    elif bloco.get("type") in ("file", "image"):                              # {"base64" ou "data", "mime_type"}
+        dados = bloco.get("base64") or bloco.get("data") or ""
+        mime = bloco.get("mime_type") or "application/octet-stream"
+        url = f"data:{mime};base64,{dados}" if dados else ""
+        nome = bloco.get("filename") or (bloco.get("metadata") or {}).get("filename")
+    else:
+        return None
+    m = re.match(r"data:([^;,]+);base64,(.+)", url, re.S)
+    if not m:
+        return None
+    mime = m[1]
+    return {"filename": nome or f"anexo.{mime.split('/')[-1]}", "mime_type": mime, "base64": m[2]}
+
+
+def separar_anexo(estado: Estado) -> tuple[Estado, dict | None]:
+    """A mensagem com arquivo dentro (lista de blocos) vira texto, e o arquivo vai para o campo `anexo`, por onde o
+    ag_documento o lê. A mensagem de texto, como chega pelo /chat, passa sem mudança."""
+    ultima = estado["mensagens"][-1]
+    if not isinstance(ultima.content, list):
+        return estado, None
+    textos, anexo = [], None
+    for bloco in ultima.content:
+        if isinstance(bloco, str):
+            textos.append(bloco)
+        elif bloco.get("type") == "text":
+            textos.append(bloco.get("text") or "")
+        else:
+            anexo = _bloco_para_anexo(bloco) or anexo
+    texto = HumanMessage(" ".join(t.strip() for t in textos if t.strip()), id=ultima.id)
+    novo = {**estado, "mensagens": [*estado["mensagens"][:-1], texto]}
+    if anexo and not estado.get("anexo"):
+        novo["anexo"] = anexo
+        return novo, anexo
+    return novo, None
+
+
 @traceable(name="reescrever_mensagem")
 def reescrever(estado: Estado) -> dict:
+    estado, anexo_na_mensagem = separar_anexo(estado)
     ultima = estado["mensagens"][-1]
     condicoes = []
     if not ultima.content.strip():
@@ -192,5 +236,8 @@ def reescrever(estado: Estado) -> dict:
         # o arquivo fica visível na própria mensagem: sem a marca, o supervisor lia "segue a nota" e
         # concluía que não havia arquivo
         reescrita += f" [arquivo anexado: {estado['anexo']['filename']}]"
-    return {"mensagens": [HumanMessage(reescrita, id=ultima.id, additional_kwargs={"condicoes": condicoes})],
-            "pedidos": nova_rodada(estado.get("pedidos", []))}
+    saida = {"mensagens": [HumanMessage(reescrita, id=ultima.id, additional_kwargs={"condicoes": condicoes})],
+             "pedidos": nova_rodada(estado.get("pedidos", []))}
+    if anexo_na_mensagem:
+        saida["anexo"] = anexo_na_mensagem
+    return saida
